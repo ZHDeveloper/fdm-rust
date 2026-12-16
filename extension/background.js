@@ -304,6 +304,79 @@ async function getCookiesForUrl(url, pageUrl = '') {
   return Array.from(byName, ([name, value]) => `${name}=${value}`).join('; ');
 }
 
+// 浏览器发出请求时实际携带的 Cookie。有些放行 Cookie 由浏览器网络层管理，
+// chrome.cookies 读不到；从真实请求头里抄下来最可靠。
+const observedRequestCookies = new Map(); // url -> { value, at }
+const OBSERVED_COOKIE_TTL_MS = 60 * 1000;
+const OBSERVED_COOKIE_LIMIT = 200;
+
+function urlKey(raw) {
+  return typeof raw === 'string' ? raw.split('#')[0] : '';
+}
+
+function rememberRequestCookie(url, cookieValue) {
+  const key = urlKey(url);
+  if (!key || !cookieValue) return;
+  const now = Date.now();
+  if (observedRequestCookies.has(key)) observedRequestCookies.delete(key);
+  observedRequestCookies.set(key, { value: cookieValue, at: now });
+  if (observedRequestCookies.size <= OBSERVED_COOKIE_LIMIT) return;
+  for (const [k, entry] of observedRequestCookies) {
+    if (now - entry.at > OBSERVED_COOKIE_TTL_MS) observedRequestCookies.delete(k);
+  }
+  while (observedRequestCookies.size > OBSERVED_COOKIE_LIMIT) {
+    const oldest = observedRequestCookies.keys().next().value;
+    if (oldest === undefined) break;
+    observedRequestCookies.delete(oldest);
+  }
+}
+
+function getObservedCookie(url) {
+  const key = urlKey(url);
+  if (!key) return '';
+  const entry = observedRequestCookies.get(key);
+  if (!entry) return '';
+  if (Date.now() - entry.at > OBSERVED_COOKIE_TTL_MS) {
+    observedRequestCookies.delete(key);
+    return '';
+  }
+  return entry.value;
+}
+
+/**
+ * 被动记录浏览器实际发出的 GET 请求里的 Cookie 头。
+ * 下载接管触发时，浏览器已经用自己的会话把下载请求发出去并拿到响应；
+ * 优先复用这份请求头，就能带上 chrome.cookies 读不到的验证 Cookie。
+ */
+function trackRequestCookies() {
+  const api = chrome.webRequest;
+  if (!api || !api.onSendHeaders || typeof api.onSendHeaders.addListener !== 'function') return;
+  const listener = (details) => {
+    if (!details || details.method !== 'GET') return;
+    const headers = details.requestHeaders || [];
+    const values = [];
+    for (const header of headers) {
+      if (!header || !header.name || header.name.toLowerCase() !== 'cookie') continue;
+      if (header.value) values.push(header.value);
+    }
+    if (values.length > 0) rememberRequestCookie(details.url, values.join('; '));
+  };
+  const filter = {
+    urls: ['http://*/*', 'https://*/*'],
+    types: ['main_frame', 'sub_frame', 'object', 'other']
+  };
+  try {
+    api.onSendHeaders.addListener(listener, filter, ['requestHeaders', 'extraHeaders']);
+  } catch (e) {
+    // 旧版 Chrome 不认 extraHeaders 时退回普通监听（可能只拿得到非敏感头）。
+    try {
+      api.onSendHeaders.addListener(listener, filter, ['requestHeaders']);
+    } catch (e2) {
+      console.warn('[FDM Ext] 请求 Cookie 监听初始化失败:', e2);
+    }
+  }
+}
+
 async function sendTaskToFDM(payload) {
   const endpoint = `${getServerBaseUrl()}/api/browser/intercept`;
   try {
@@ -769,10 +842,10 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       }
 
       try {
-        const cookieHeader = await getCookiesForUrl(
-          item.finalUrl || item.url,
-          item.referrer || ''
-        );
+        // 优先用浏览器下载请求里实际带过的 Cookie，读不到再退回 cookies 查询。
+        const cookieHeader = getObservedCookie(item.finalUrl || '')
+          || getObservedCookie(item.url || '')
+          || await getCookiesForUrl(item.finalUrl || item.url, item.referrer || '');
         const headers = {
           'User-Agent': navigator.userAgent
         };
@@ -1067,6 +1140,7 @@ chrome.action.onClicked.addListener(() => {
   }
   try { setupContextMenus(); } catch (e) { console.warn('[FDM Ext] 菜单初始化失败:', e); }
   try { trackFormPosts(); } catch (e) { console.warn('[FDM Ext] 表单监听初始化失败:', e); }
+  try { trackRequestCookies(); } catch (e) { console.warn('[FDM Ext] 请求 Cookie 监听初始化失败:', e); }
   try { ensureStatusAlarm(); } catch (e) { console.warn('[FDM Ext] 定时器初始化失败:', e); }
   // Service Worker 活跃期间保持 5 秒刷新；休眠后由 alarms 兜底。
   setInterval(checkServerStatus, 5000);
