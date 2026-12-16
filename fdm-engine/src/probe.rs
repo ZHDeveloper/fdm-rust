@@ -6,7 +6,7 @@ use anyhow::anyhow;
 use fdm_core::{filename_from_headers_or_url, is_eligible_github_url, Settings, USER_AGENT};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, RANGE, SERVER,
+    CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
 use reqwest::Client;
 
@@ -15,8 +15,6 @@ pub struct ProbeResult {
     pub supports_range: bool,
     pub total: Option<u64>,
     pub filename: String,
-    /// 腾讯 EdgeOne WAF 会拦截并发 Range 请求，只能单连接顺序下载。
-    pub edgeone: bool,
 }
 
 pub fn build_client(settings: &Settings) -> anyhow::Result<Client> {
@@ -116,7 +114,6 @@ async fn probe_inner(
     let headers = headers_map(custom);
     let mut supports_range = false;
     let mut total: Option<u64> = None;
-    let mut edgeone = false;
     let mut resolved_headers = HeaderMap::new();
 
     if let Ok(resp) = client
@@ -131,7 +128,6 @@ async fn probe_inner(
             tracing::warn!(url = %url, error = %err, "下载地址 HEAD 探测失败");
         })
     {
-        edgeone = is_edgeone_waf(resp.status().as_u16(), resp.headers());
         let head_status = resp.status().as_u16();
         if head_status < 400 {
             resolved_headers = resp.headers().clone();
@@ -163,7 +159,6 @@ async fn probe_inner(
         {
             let status = resp.status().as_u16();
             let get_headers = resp.headers().clone();
-            edgeone |= is_edgeone_waf(status, &get_headers);
             if is_html_error(url, &get_headers) {
                 // GitHub 二进制下载被镜像换成了 HTML 错误页。
                 total = None;
@@ -234,7 +229,6 @@ async fn probe_inner(
         supports_range,
         total,
         filename,
-        edgeone,
     })
 }
 
@@ -309,17 +303,6 @@ pub async fn fetch_torrent_bytes_candidates(
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow!("没有可用的种子文件地址")))
-}
-
-/// 腾讯 EdgeOne WAF：返回 567，或带 `EO-*` / `Server: EdgeOne` 响应头。
-fn is_edgeone_waf(status: u16, headers: &HeaderMap) -> bool {
-    status == 567
-        || headers
-            .keys()
-            .any(|name| name.as_str().to_ascii_lowercase().starts_with("eo-"))
-        || header_text(headers, SERVER)
-            .to_ascii_lowercase()
-            .contains("edgeone")
 }
 
 fn header_text(headers: &HeaderMap, name: HeaderName) -> String {
@@ -414,18 +397,19 @@ mod tests {
     }
 
     #[test]
-    fn detects_edgeone_waf() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("eo-log-uuid"),
-            HeaderValue::from_static("x"),
+    fn headers_map_preserves_custom_cookie() {
+        let mut custom = HashMap::new();
+        custom.insert("Cookie".to_string(), "cf_clearance=abc; sid=1".to_string());
+        custom.insert("Referer".to_string(), "https://example.com/page".to_string());
+        let headers = headers_map(&custom);
+        assert_eq!(
+            headers.get("cookie").and_then(|v| v.to_str().ok()),
+            Some("cf_clearance=abc; sid=1")
         );
-        assert!(is_edgeone_waf(200, &headers));
-        let mut server = HeaderMap::new();
-        server.insert(SERVER, HeaderValue::from_static("EdgeOne"));
-        assert!(is_edgeone_waf(200, &server));
-        assert!(is_edgeone_waf(567, &HeaderMap::new()));
-        assert!(!is_edgeone_waf(200, &HeaderMap::new()));
+        assert_eq!(
+            headers.get("referer").and_then(|v| v.to_str().ok()),
+            Some("https://example.com/page")
+        );
     }
 
     #[test]
