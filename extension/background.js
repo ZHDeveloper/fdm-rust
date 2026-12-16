@@ -259,16 +259,49 @@ function isInterceptableUrl(url) {
     && (url.startsWith('http://') || url.startsWith('https://'));
 }
 
-async function getCookiesForUrl(url) {
+function cookieOrigin(raw) {
   try {
-    const cookies = await chrome.cookies.getAll({ url });
-    if (cookies && cookies.length > 0) {
-      return cookies.map(c => `${c.name}=${c.value}`).join('; ');
+    const origin = new URL(raw).origin;
+    return origin && origin !== 'null' ? origin : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 读取请求 url 时应携带的 Cookie。
+ * Chrome 的 cookies.getAll({ url }) 默认只返回未分区 Cookie；Cloudflare 等验证后下发的
+ * 放行 Cookie 可能带 Partitioned 属性，只查一次会得到空串，FDM 随后就会因缺少验证
+ * Cookie 被 403。这里按顶层站点 origin 补查分区 Cookie，再按名字去重拼接。
+ * pageUrl 仅用于提供顶层站点，不会把页面自己域名的 Cookie 带给其它下载地址。
+ */
+async function getCookiesForUrl(url, pageUrl = '') {
+  if (!url) return '';
+  const topLevelSites = [];
+  for (const raw of [url, pageUrl]) {
+    const origin = cookieOrigin(raw);
+    if (origin && !topLevelSites.includes(origin)) topLevelSites.push(origin);
+  }
+  const byName = new Map();
+  const collect = (cookies) => {
+    for (const cookie of cookies || []) {
+      if (!cookie || !cookie.name || byName.has(cookie.name)) continue;
+      byName.set(cookie.name, cookie.value);
     }
+  };
+  try {
+    collect(await chrome.cookies.getAll({ url }));
   } catch (e) {
     console.warn('[FDM Ext] 读取 Cookie 失败:', e);
   }
-  return '';
+  for (const topLevelSite of topLevelSites) {
+    try {
+      collect(await chrome.cookies.getAll({ url, partitionKey: { topLevelSite } }));
+    } catch {
+      // 旧版 Chrome 不认 partitionKey，只能拿到未分区 Cookie；忽略并保留已读到的结果。
+    }
+  }
+  return Array.from(byName, ([name, value]) => `${name}=${value}`).join('; ');
 }
 
 async function sendTaskToFDM(payload) {
@@ -736,7 +769,10 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       }
 
       try {
-        const cookieHeader = await getCookiesForUrl(item.finalUrl || item.url);
+        const cookieHeader = await getCookiesForUrl(
+          item.finalUrl || item.url,
+          item.referrer || ''
+        );
         const headers = {
           'User-Agent': navigator.userAgent
         };
@@ -876,7 +912,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
 
-  const cookieHeader = await getCookiesForUrl(targetUrl);
+  const pageUrl = (tab && tab.url) || '';
+  const cookieHeader = await getCookiesForUrl(targetUrl, pageUrl);
   const headers = {
     'User-Agent': navigator.userAgent,
     'Referer': (tab && tab.url) || ''
